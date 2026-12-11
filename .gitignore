@@ -26,3 +26,16 @@ local_results.json
 blockchain_ledger.json
 # Test images
 id_images/
+
+.env
+.env.*
+!.env.example
+
+serviceAccountKey.json
+*service-account*.json
+
+venv/
+__pycache__/
+*.pyc
+
+local_results.json

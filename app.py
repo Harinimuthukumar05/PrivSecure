@@ -18,14 +18,20 @@ import os
 import json
 import tempfile
 import logging
+import secrets
 from flask_cors import CORS
 from pathlib import Path
 
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, send_file, after_this_request
 from flask_cors import CORS
 
 # ── Core OCR/redaction pipeline ──────────────────────────────────────────────
-from data_redaction_testing import extract_id_data, redact_sensitive_fields, ID_FIELDS
+from data_redaction_testing import (
+    extract_id_data,
+    redact_sensitive_fields,
+    create_redacted_document,
+    ID_FIELDS,
+)
 
 # ── Storage & verification backend ───────────────────────────────────────────
 from storage_backend import (
@@ -43,7 +49,8 @@ from storage_backend import (
 # ---------------------------------------------------------------------------
 
 app = Flask(__name__, static_folder=".", static_url_path="")
-CORS(app)
+CORS(app, resources={r"/api/*": {"origins": os.getenv("CORS_ORIGINS", "*").split(",")}})
+app.config["MAX_CONTENT_LENGTH"] = int(os.getenv("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,6 +59,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "pdf"}
+ALLOWED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
 
 
 def _allowed(filename: str) -> bool:
@@ -106,6 +114,9 @@ def api_extract():
     if not file.filename:
         return jsonify({"success": False, "error": "Empty filename."}), 400
 
+    if file.mimetype not in ALLOWED_MIME_TYPES:
+        return jsonify({"success": False, "error": "Unsupported MIME type."}), 415
+
     if not _allowed(file.filename):
         return jsonify({
             "success": False,
@@ -118,13 +129,15 @@ def api_extract():
         file.save(tmp_path)
 
     try:
-        print("EXTRACT API HIT")
-        logger.info(f"Processing upload: {file.filename} → {tmp_path}")
+        logger.info("Processing document upload")
         status_messages = ["File received and saved"]
 
         # ── Step 1: OCR extraction ────────────────────────────────────────
         extracted = extract_id_data(tmp_path)
-        extracted["source_file"] = file.filename
+        ocr_lines = extracted.pop("_ocr_lines", [])
+        ocr_confidence = extracted.pop("_ocr_confidence", 0.0)
+        ocr_uncertain = extracted.pop("_ocr_uncertain", False)
+        extracted["source_file"] = Path(file.filename).name
         status_messages += [
             "Image preprocessing complete",
             "PaddleOCR multi-variant pass complete",
@@ -146,7 +159,23 @@ def api_extract():
 
         # ── Step 3: Redaction ─────────────────────────────────────────────
         redacted = redact_sensitive_fields(extracted, mode="partial")
-        status_messages.append("Redaction applied successfully")
+        redacted_dir = Path(tempfile.gettempdir()) / "privsecure_redacted"
+        redacted_dir.mkdir(parents=True, exist_ok=True)
+        redacted_suffix = suffix if suffix != ".jpeg" else ".jpg"
+        redacted_path = redacted_dir / f"{secrets.token_hex(16)}{redacted_suffix}"
+        redaction_validation = create_redacted_document(
+            tmp_path,
+            str(redacted_path),
+            extracted,
+            ocr_lines,
+        )
+        if not redaction_validation["success"]:
+            try:
+                redacted_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError("Generated document failed sensitive-content validation")
+        status_messages.append("Irreversible document redaction applied and validated")
 
         # ── Step 4: Generate public verification ID + private access key ──
         verification_id = generate_verification_id()
@@ -179,19 +208,28 @@ def api_extract():
             )
         else:
             bc_err = storage_status_detail.get("blockchain_error") or "ledger write failed"
-            status_messages.append(f"Ledger write error ({bc_err}) — data stored locally")
+            status_messages.append(f"Ledger write error ({bc_err})")
 
         verification_status = "VERIFIED" if blockchain_verified else "PARTIAL"
         status_messages.append(f"Verification status: {verification_status}")
 
+        public_extracted = redact_sensitive_fields(extracted, mode="partial")
+        redacted_filename = f"{verification_id}{redacted_suffix}"
+        (redacted_dir / f"{verification_id}.json").write_text(
+            json.dumps({"path": str(redacted_path), "filename": redacted_filename}, ensure_ascii=False),
+            encoding="utf-8",
+        )
         return jsonify({
             "success":            True,
             "id_type":            id_type,
-            "extracted":          extracted,
+            "extracted":          public_extracted,
             "redacted":           redacted,
             "verification_id":    verification_id,
             "access_key":         access_key,           # shown once — user must save it
             "confidence":         confidence,
+            "ocr_confidence":     round(ocr_confidence * 100),
+            "ocr_uncertain":      ocr_uncertain,
+            "redacted_download_url": f"/api/redacted/{verification_id}",
             "blockchain_verified": blockchain_verified,
             "blockchain_tx":      storage_status_detail.get("blockchain_tx"),
             "storage_status":     storage_status_str,
@@ -199,15 +237,17 @@ def api_extract():
             "status_messages":    status_messages,
         })
 
-    except FileNotFoundError as e:
-        logger.error(f"File not found: {e}")
-        return jsonify({"success": False, "error": str(e)}), 404
+    except FileNotFoundError:
+        logger.warning("Uploaded file could not be read")
+        return jsonify({"success": False, "error": "Uploaded file could not be read."}), 400
 
-    except Exception as e:
-        logger.exception(f"Pipeline error: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({"success": False, "error": f"Processing failed: {str(e)}"}), 500
+    except RuntimeError as e:
+        logger.error("Document pipeline failed")
+        return jsonify({"success": False, "error": str(e)}), 422
+
+    except Exception:
+        logger.exception("Pipeline error")
+        return jsonify({"success": False, "error": "Processing failed. Please try another document."}), 500
 
     finally:
         try:
@@ -260,9 +300,9 @@ def api_verify():
             # Explicitly exclude any data field — verification must not leak data
         })
 
-    except Exception as e:
-        logger.exception(f"Verification error: {e}")
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Verification error")
+        return jsonify({"success": False, "error": "Verification failed. Please try again."}), 500
 
 
 # ── /api/retrieve ─────────────────────────────────────────────────────────────
@@ -344,9 +384,43 @@ def api_retrieve():
             "unauthorized": True,
         }), 401
 
-    except Exception as e:
-        logger.exception(f"Retrieval error: {e}")
-        return jsonify({"success": False, "error": str(e)}), 500
+    except Exception:
+        logger.exception("Retrieval error")
+        return jsonify({"success": False, "error": "Retrieval failed. Please try again."}), 500
+
+
+@app.route("/api/redacted/<verification_id>", methods=["POST"])
+def api_download_redacted(verification_id: str):
+    body = request.get_json(silent=True) or {}
+    access_key = (body.get("access_key") or "").strip().upper()
+    if not access_key:
+        return jsonify({"success": False, "error": "access_key is required."}), 401
+
+    try:
+        retrieve_result(verification_id.upper(), access_key)
+        manifest = Path(tempfile.gettempdir()) / "privsecure_redacted" / f"{verification_id.upper()}.json"
+        if not manifest.exists():
+            return jsonify({"success": False, "error": "Redacted document not found."}), 404
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+        path = Path(meta["path"])
+        if not path.is_file():
+            return jsonify({"success": False, "error": "Redacted document not found."}), 404
+
+        @after_this_request
+        def remove_download_files(response):
+            try:
+                path.unlink(missing_ok=True)
+                manifest.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Temporary redacted document cleanup failed")
+            return response
+
+        return send_file(path, as_attachment=True, download_name=meta["filename"])
+    except PermissionError:
+        return jsonify({"success": False, "error": "Unauthorized Access."}), 401
+    except Exception:
+        logger.exception("Redacted document download failed")
+        return jsonify({"success": False, "error": "Unable to download redacted document."}), 500
 
 
 # ── /api/status ───────────────────────────────────────────────────────────────
@@ -364,6 +438,11 @@ def api_status():
         "firebase_enabled": firebase_enabled,
         "blockchain":       get_blockchain_status(),
     })
+
+
+@app.errorhandler(413)
+def upload_too_large(_error):
+    return jsonify({"success": False, "error": "Upload exceeds the allowed size."}), 413
 
 
 # ---------------------------------------------------------------------------

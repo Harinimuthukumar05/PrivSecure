@@ -118,7 +118,6 @@ from dotenv import find_dotenv, load_dotenv
 
 # Load environment variables from .env file
 load_dotenv()
-print("ENV FILE:", find_dotenv())
 # print("LOADED KEY:", os.getenv("GROQ_API_KEY"))  # removed: was leaking secret key into logs
 
 # =============================================================================
@@ -239,17 +238,9 @@ except ImportError:
 # =============================================================================
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-if not GROQ_API_KEY:
-    raise EnvironmentError(
-        "GROQ_API_KEY not found. Create a .env file with:\n  GROQ_API_KEY=your_key_here"
-    )
 
 # OCR.space API key (read from environment — never hardcoded)
 OCR_SPACE_API_KEY = os.getenv("OCR_SPACE_API_KEY", "")
-if not OCR_SPACE_API_KEY:
-    raise EnvironmentError(
-        "OCR_SPACE_API_KEY not found. Create a .env file with:\n  OCR_SPACE_API_KEY=your_key_here"
-    )
 
 OCR_SPACE_ENDPOINT = "https://api.ocr.space/parse/image"
 OCR_SPACE_ENGINE = "2"  # OCR Engine 2 — better accuracy for small/dense text (PAN, Aadhaar)
@@ -270,7 +261,7 @@ GROQ_MODEL = "llama-3.3-70b-versatile"
 # =============================================================================
 
 # Aadhaar: 12 digits, optionally grouped as XXXX XXXX XXXX
-AADHAAR_RE = re.compile(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}\b")
+AADHAAR_RE = re.compile(r"(?<!\d)(?:\d[\s-]*){12}(?!\d)")
 
 # VID (Virtual ID): 16 digits, optionally grouped as XXXX XXXX XXXX XXXX
 # Used to detect and reject 12-digit substrings that are part of a VID
@@ -294,8 +285,11 @@ VOTER_RE = re.compile(r"\b[A-Z]{3}[0-9]{7}\b", re.IGNORECASE)
 # Date of Birth: DD/MM/YYYY or DD-MM-YYYY
 DOB_RE = re.compile(r"\b\d{2}[/\-\.]\d{2}[/\-\.]\d{4}\b")
 
-# Indian phone: starts with 6-9, total 10 digits
-PHONE_RE = re.compile(r"\b[6-9]\d{9}\b")
+# Indian phone: optional +91/91/0 prefix, then a 10-digit mobile number
+PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[ -]*)?[0]?[ -]*[6-9](?:\d[ -]?){9}(?!\d)")
+
+# Common PII patterns used for cross-category false-positive guards.
+EMAIL_RE = re.compile(r"(?<![\w.+-])[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![\w.-])", re.IGNORECASE)
 
 
 # =============================================================================
@@ -336,7 +330,7 @@ ID_FIELDS = {
 # ---- Metadata fields always preserved in final output ----
 # NOTE: Underscore-prefixed fields excluded per data redaction requirements
 METADATA_FIELDS = {
-    "id_type", "source_file"
+    "id_type", "source_file", "_ocr_confidence", "_ocr_uncertain", "_ocr_lines"
 }
 
 # =============================================================================
@@ -364,8 +358,10 @@ _groq_client = None
 
 
 def get_groq_client() -> "Groq":
-    """Initialize Groq client once and reuse."""
+    """Initialize Groq client once and reuse; return a clear error if unavailable."""
     global _groq_client
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is not configured")
     if _groq_client is None:
         logger.info("Initializing Groq client...")
         _groq_client = Groq(api_key=GROQ_API_KEY)
@@ -521,6 +517,10 @@ def _ocr_space_upload(image_array: np.ndarray) -> dict:
         logger.error("[ocr.space] Failed to encode image for upload.")
         return {}
 
+    if not OCR_SPACE_API_KEY:
+        logger.warning("[ocr.space] OCR_SPACE_API_KEY is not configured")
+        return {}
+
     files = {"file": ("image.png", buffer.tobytes(), "image/png")}
     data = {
         "apikey": OCR_SPACE_API_KEY,
@@ -642,6 +642,18 @@ def run_ocr(image_array: np.ndarray) -> list[dict]:
             logger.debug(f"  → Discarded (conf={conf:.2f} < {OCR_CONFIDENCE_THRESHOLD})")
 
     return filtered
+
+
+def scale_ocr_boxes_to_source(ocr_lines: list[dict], source_width: int, source_height: int, variant_width: int, variant_height: int) -> list[dict]:
+    """Scale OCR overlay polygons from a preprocessing variant back to source pixels."""
+    scale_x = source_width / max(variant_width, 1)
+    scale_y = source_height / max(variant_height, 1)
+    for line in ocr_lines:
+        for point in line.get("bbox", []):
+            if len(point) >= 2:
+                point[0] = float(point[0]) * scale_x
+                point[1] = float(point[1]) * scale_y
+    return ocr_lines
 
 
 def ocr_lines_to_text(ocr_lines: list[dict]) -> str:
@@ -1223,13 +1235,17 @@ def extract_aadhaar_contextual(text: str) -> str | None:
                 f"[aadhaar] Candidate '{candidate_digits}' "
                 f"(keyword_line={is_keyword_line})"
             )
+            if not validateVerhoeff(candidate_digits):
+                logger.debug(f"[aadhaar] Rejected invalid Verhoeff checksum: {candidate_digits}")
+                continue
+
             if is_keyword_line:
                 preferred.append(candidate_digits)
             else:
                 fallback.append(candidate_digits)
 
     for candidate in preferred + fallback:
-        logger.info(f"[aadhaar] Accepted Aadhaar: {candidate}")
+        logger.info("[aadhaar] Accepted Aadhaar-format candidate")
         return candidate
 
     logger.debug("[aadhaar] No valid Aadhaar found after VID filtering")
@@ -2237,22 +2253,31 @@ def score_extraction(
 # =============================================================================
 
 def _partial_mask(value: str, mask_char: str = "X", keep_last: int = 4) -> str:
-    """Mask all but the last `keep_last` characters."""
-    digits_only = re.sub(r"\D", "", value)
-    if len(digits_only) >= keep_last:
-        masked = mask_char * (len(digits_only) - keep_last) + digits_only[-keep_last:]
-        if len(digits_only) == 12:
-            masked = f"{mask_char*4} {mask_char*4} {digits_only[-4:]}"
-        return masked
-    if len(value) > keep_last:
-        return mask_char * (len(value) - keep_last) + value[-keep_last:]
-    return mask_char * len(value)
+    """Mask all but the last characters while preserving alphanumeric structure."""
+    compact = re.sub(r"[\s-]", "", str(value))
+    if len(compact) <= keep_last:
+        return mask_char * len(compact)
+
+    masked_chars = []
+    visible_remaining = keep_last
+    for char in reversed(compact):
+        if visible_remaining:
+            masked_chars.append(char)
+            visible_remaining -= 1
+        else:
+            masked_chars.append(mask_char)
+    return "".join(reversed(masked_chars))
 
 
 _REDACT_FIELDS: dict[str, int] = {
     "aadhaar_number":  4,
     "pan_number":      3,
     "phone_number":    4,
+    "name":            2,
+    "father_name":     2,
+    "date_of_birth":   4,
+    "address":         0,
+    "email":           0,
     "license_number":  4,
     "voter_id_number": 4,
 }
@@ -2348,6 +2373,9 @@ def extract_id_data(file_path: str) -> dict:
             for idx, variant in enumerate(variants):
                 logger.info(f"Running OCR variant {idx + 1}/{len(variants)}...")
                 ocr_lines = run_ocr(variant)
+                variant_h, variant_w = variant.shape[:2]
+                source_h, source_w = raw_img.shape[:2]
+                scale_ocr_boxes_to_source(ocr_lines, source_w, source_h, variant_w, variant_h)
                 all_ocr_lines.extend(ocr_lines)
     else:
         logger.info("Image file detected.")
@@ -2361,6 +2389,9 @@ def extract_id_data(file_path: str) -> dict:
         for idx, variant in enumerate(variants):
             logger.info(f"Running OCR variant {idx + 1}/{len(variants)}...")
             ocr_lines = run_ocr(variant)
+            variant_h, variant_w = variant.shape[:2]
+            source_h, source_w = raw_img.shape[:2]
+            scale_ocr_boxes_to_source(ocr_lines, source_w, source_h, variant_w, variant_h)
             all_ocr_lines.extend(ocr_lines)
 
     logger.info(f"Total OCR lines before dedup: {len(all_ocr_lines)}")
@@ -2455,6 +2486,12 @@ def extract_id_data(file_path: str) -> dict:
     # ------------------------------------------------------------------
     final_result = filter_fields_by_id_type(scored, id_type)
 
+    ocr_confs = [ln.get("confidence", 0) for ln in all_ocr_lines if ln.get("confidence") is not None]
+    ocr_confidence = round(sum(ocr_confs) / len(ocr_confs), 4) if ocr_confs else 0.0
+    final_result["_ocr_confidence"] = ocr_confidence
+    final_result["_ocr_uncertain"] = ocr_confidence < OCR_CONFIDENCE_THRESHOLD or not all_ocr_lines
+    final_result["_ocr_lines"] = all_ocr_lines
+
     # ------------------------------------------------------------------
     # STEP 17: Redact for safe logging
     # ------------------------------------------------------------------
@@ -2464,13 +2501,104 @@ def extract_id_data(file_path: str) -> dict:
         f"{json.dumps(redacted_for_log, indent=2, ensure_ascii=False)}"
     )
 
-    # Return UNREDACTED data — redact at the API/UI boundary as needed
+    # OCR geometry is internal and must be stripped at API/storage boundaries.
     return final_result
 
 
 # =============================================================================
 # ENTRY POINT
 # =============================================================================
+
+def create_redacted_document(source_path: str, destination_path: str, extracted: dict, ocr_lines: list[dict] | None = None) -> dict:
+    """Create a share-safe PDF or image and verify known sensitive values are absent."""
+    source = Path(source_path)
+    destination = Path(destination_path)
+    sensitive_fields = set(_REDACT_FIELDS.keys())
+    values = []
+    for field in sensitive_fields:
+        value = extracted.get(field)
+        if value:
+            value_text = str(value).strip()
+            values.append(value_text)
+            compact = re.sub(r"[\s-]", "", value_text)
+            if compact != value_text:
+                values.append(compact)
+
+    remaining = []
+    matched = 0
+
+    if source.suffix.lower() == ".pdf":
+        if not PYMUPDF_AVAILABLE:
+            raise RuntimeError("PyMuPDF is required for irreversible PDF redaction")
+        doc = fitz.open(str(source))
+        for page in doc:
+            rect_count = 0
+            for value in values:
+                variants = {value, value.upper(), value.lower()}
+                for variant in variants:
+                    if len(variant) < 4:
+                        continue
+                    for rect in page.search_for(variant):
+                        page.add_redact_annot(rect, fill=(0, 0, 0))
+                        rect_count += 1
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE)
+            matched += rect_count
+        doc.save(str(destination), garbage=4, deflate=True, clean=True)
+        doc.close()
+
+        check_doc = fitz.open(str(destination))
+        for page in check_doc:
+            output_text = page.get_text("text")
+            for value in values:
+                compact_output = re.sub(r"[\s-]", "", output_text)
+                compact_value = re.sub(r"[\s-]", "", value)
+                if compact_value and compact_value in compact_output:
+                    remaining.append(value)
+        check_doc.close()
+    else:
+        image = cv2.imread(str(source))
+        if image is None:
+            raise RuntimeError("Unable to read uploaded image")
+        height, width = image.shape[:2]
+        for line in ocr_lines or []:
+            text = str(line.get("text", ""))
+            if not any(v.lower() in text.lower() for v in values if v):
+                continue
+            bbox = line.get("bbox") or []
+            if len(bbox) < 4:
+                continue
+            xs = [float(pt[0]) for pt in bbox]
+            ys = [float(pt[1]) for pt in bbox]
+            scale_x = 1.0
+            scale_y = 1.0
+            x1, y1 = max(0, int(min(xs) * scale_x)), max(0, int(min(ys) * scale_y))
+            x2, y2 = min(width, int(max(xs) * scale_x)), min(height, int(max(ys) * scale_y))
+            cv2.rectangle(image, (x1, y1), (x2, y2), (0, 0, 0), thickness=-1)
+            matched += 1
+        cv2.imwrite(str(destination), image)
+
+        validation_image = cv2.imread(str(destination))
+        if validation_image is None:
+            remaining.append("redacted image unreadable")
+        elif TESSERACT_AVAILABLE:
+            try:
+                validation_text = pytesseract.image_to_string(validation_image)
+                compact_output = re.sub(r"[\s-]", "", validation_text)
+                for value in values:
+                    compact_value = re.sub(r"[\s-]", "", value)
+                    if compact_value and compact_value in compact_output:
+                        remaining.append(value)
+            except Exception:
+                logger.warning("Post-redaction image OCR validation was unavailable")
+
+    unique_remaining = sorted(set(remaining))
+    return {
+        "success": not unique_remaining,
+        "matched_regions": matched,
+        "remaining_sensitive_values": len(unique_remaining),
+        "output_path": str(destination),
+    }
+
 
 if __name__ == "__main__":
     import sys

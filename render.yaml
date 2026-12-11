@@ -1,12 +1,19 @@
 services:
   - type: web
     name: privsecure
-    env: python
-
-    buildCommand: |
-      pip install -r requirements.txt
-      apt-get update
-      apt-get install -y tesseract-ocr
-      apt-get install -y poppler-utils
-
-    startCommand: gunicorn app:app
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/status
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: MAX_UPLOAD_MB
+        value: 20
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OCR_SPACE_API_KEY
+        sync: false
+      - key: FIREBASE_CREDENTIALS
+        sync: false
+      - key: FIREBASE_DATABASE_URL
+        sync: false
