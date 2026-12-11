@@ -27,3 +27,6 @@ firebase-admin
 
 # Environment variables
 python-dotenv
+
+# Testing
+pytest

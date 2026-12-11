@@ -1040,6 +1040,7 @@ footer {
 <script>
 /* ── STATE ── */
 let currentExtracted = null;
+let currentRedactedUrl = null;
 let currentFileName = null;
 let hashStore = {};
 let docCount = 0;
@@ -1192,6 +1193,7 @@ function extractData(file) {
       // Store credentials in memory
       currentVerificationId  = resp.verification_id || null;
       currentAccessKey       = resp.access_key || null;
+      currentRedactedUrl     = resp.redacted_download_url || null;
       currentUploadTimestamp = new Date().toISOString();
 
       /* Pre-fill the verification input */
@@ -1384,13 +1386,30 @@ function downloadJson() {
   showToast('JSON downloaded!', 'success');
 }
 
-function downloadRedacted() {
-  const content = document.getElementById('redactedPreview').innerText;
-  const blob = new Blob([content], {type: 'text/plain'});
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-  a.download = (currentFileName || 'doc').replace(/\.[^.]+$/, '') + '_redacted.txt';
-  a.click();
-  showToast('Redacted document downloaded!', 'success');
+async function downloadRedacted() {
+  if (!currentRedactedUrl || !currentVerificationId || !currentAccessKey) {
+    showToast('Process a document first to download its redacted file.', 'error');
+    return;
+  }
+  try {
+    const response = await fetch(`${API_BASE}${currentRedactedUrl}`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({access_key: currentAccessKey})
+    });
+    if (!response.ok) throw new Error('Unable to download redacted document');
+    const blob = await response.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^";]+)"?/);
+    a.download = match ? match[1] : (currentFileName || 'document').replace(/\.[^.]+$/, '') + '_redacted.pdf';
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showToast('Redacted document downloaded!', 'success');
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
 }
 
 /* ── HASH GENERATION (server-issued; shown after extraction) ── */

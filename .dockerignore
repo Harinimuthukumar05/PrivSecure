@@ -9,3 +9,8 @@ venv/
 .venv/
 uploads/
 ocr_extraction.log
+
+serviceAccountKey.json
+*service-account*.json
+local_results.json
+*.pem

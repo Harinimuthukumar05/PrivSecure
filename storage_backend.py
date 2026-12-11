@@ -35,8 +35,12 @@ logger = logging.getLogger(__name__)
 # Firebase Setup
 # ============================================================
 
-SERVICE_ACCOUNT_PATH = "serviceAccountKey.json"
-DATABASE_URL = "https://data-redaction-default-rtdb.asia-southeast1.firebasedatabase.app/"
+SERVICE_ACCOUNT_PATH = os.getenv("FIREBASE_SERVICE_ACCOUNT", "serviceAccountKey.json")
+DATABASE_URL = os.getenv("FIREBASE_DATABASE_URL", "")
+FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "")
+ENVIRONMENT = os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).lower()
+PRODUCTION = ENVIRONMENT in {"production", "prod", "render"} or bool(os.getenv("RENDER"))
+ALLOW_LOCAL_STORAGE = os.getenv("ALLOW_LOCAL_STORAGE", "true" if not PRODUCTION else "false").lower() in {"1", "true", "yes"}
 
 firebase_enabled = False
 fb_db = None
@@ -54,13 +58,20 @@ try:
             cred = credentials.Certificate(parsed_json)
         except Exception as e:
             logger.error(f"❌ Failed to parse FIREBASE_CREDENTIALS: {e}")
-    elif pathlib.Path(SERVICE_ACCOUNT_PATH).exists():
+    elif not PRODUCTION and pathlib.Path(SERVICE_ACCOUNT_PATH).exists():
         cred = credentials.Certificate(SERVICE_ACCOUNT_PATH)
     else:
-        logger.warning("⚠️ serviceAccountKey.json not found — using local JSON storage.")
+        logger.warning("Firebase credentials unavailable")
 
     if cred is not None:
         try:
+            if not DATABASE_URL:
+                raise RuntimeError("FIREBASE_DATABASE_URL is not configured")
+            credential_project = getattr(cred, "project_id", None)
+            if FIREBASE_PROJECT_ID and credential_project and credential_project != FIREBASE_PROJECT_ID:
+                raise RuntimeError("Firebase credential project does not match FIREBASE_PROJECT_ID")
+            if FIREBASE_PROJECT_ID and FIREBASE_PROJECT_ID not in DATABASE_URL:
+                raise RuntimeError("Firebase database URL does not match FIREBASE_PROJECT_ID")
             if not firebase_admin._apps:
                 firebase_admin.initialize_app(cred, {"databaseURL": DATABASE_URL})
             fb_db = firebase_db_module.reference("/")
@@ -221,13 +232,29 @@ def get_blockchain_record(verification_id: str) -> dict:
 
 def get_blockchain_status() -> dict:
     """Return a health summary of the immutable ledger."""
-    chain = _load_ledger()
+    if not firebase_enabled or fb_db is None:
+        return {
+            "type": "blockchain-inspired immutable ledger",
+            "ledger_file": f"firebase:/{LEDGER_ROOT}",
+            "block_count": 0,
+            "chain_intact": False,
+            "connected": False,
+        }
+
+    try:
+        raw = fb_db.child(LEDGER_ROOT).get()
+        connected = raw is not None or isinstance(raw, dict)
+    except Exception:
+        connected = False
+        raw = None
+
+    chain = _load_ledger() if connected else []
     return {
-        "type":         "blockchain-inspired immutable ledger",
-        "ledger_file":  f"firebase:/{LEDGER_ROOT}",
-        "block_count":  len(chain),
-        "chain_intact": _verify_chain_integrity(chain),
-        "connected":    True,
+        "type": "blockchain-inspired immutable ledger",
+        "ledger_file": f"firebase:/{LEDGER_ROOT}",
+        "block_count": len(chain),
+        "chain_intact": bool(chain) and _verify_chain_integrity(chain),
+        "connected": connected,
     }
 
 
@@ -238,7 +265,7 @@ def _verify_chain_integrity(chain: list[dict]) -> bool:
     Returns True if the chain is intact.
     """
     if not chain:
-        return True
+        return False
     for i, block in enumerate(chain):
         expected = _compute_block_hash(
             block.get("verification_id", ""),
@@ -410,10 +437,14 @@ def store_result(
         else:
             logger.warning(f"⚠️ Firebase save failed [{verification_id}]")
 
-    # 2. Local fallback (always run — data survives Firebase outages)
-    status["local"] = save_to_local(verification_id, payload)
-    if status["local"]:
-        logger.info(f"✅ Saved to local storage [{verification_id}]")
+    # 2. Local fallback is opt-in and is forbidden in production.
+    if ALLOW_LOCAL_STORAGE:
+        status["local"] = save_to_local(verification_id, payload)
+        if status["local"]:
+            logger.info(f"Saved to opt-in local storage [{verification_id}]")
+
+    if PRODUCTION and not status["firebase"]:
+        raise RuntimeError("Persistent storage is unavailable")
 
     # 3. Immutable ledger — stores verification_id + original_data_hash, NOT access_key
     ledger_result = store_hash_on_blockchain(
@@ -455,7 +486,7 @@ def retrieve_result(verification_id: str, access_key: str) -> dict | None:
         if payload:
             stored_on = "firebase"
 
-    if payload is None:
+    if payload is None and ALLOW_LOCAL_STORAGE:
         payload = get_from_local(verification_id)
         if payload:
             stored_on = "local"
@@ -524,7 +555,7 @@ def verify_document(verification_id: str) -> dict:
     payload = None
     if firebase_enabled:
         payload = get_from_firebase(verification_id)
-    if payload is None:
+    if payload is None and ALLOW_LOCAL_STORAGE:
         payload = get_from_local(verification_id)
 
     data_found = payload is not None
